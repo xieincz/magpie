@@ -7,9 +7,11 @@
 //     gateway routes it, and its reply as the agent gets it. The JS gateway
 //     middleware (internal/middleware) is the one there, registered by
 //     plugins/middleware. It fails open: a middleware that fails leaves the
-//     request as it was. A Run that is also Tried changes the body again
-//     for each provider the gateway tries the request on, and one that is
-//     also Accounts can have an account passed over for the request.
+//     request as it was. A Run that is also Tried changes the body again for
+//     each provider the gateway tries the request on, one that is also
+//     Accounts can have an account passed over for the request, and one that
+//     is also Retries can control retries, failover, replan and outgoing error
+//     status remapping.
 //   - Masker: what magpie sends to a vendor, masked as the settings say,
 //     and what the vendor answers with the values back. The redact plugin
 //     registers it. It fails closed: when the settings ask for masking and
@@ -110,6 +112,77 @@ type Account struct {
 // resting nothing. by names the middleware that said so.
 type Accounts interface {
 	Account(a Account) (skip bool, by string)
+}
+
+// RetryAttempt is what a middleware with onRetry is told when a try fails
+// and before a retry, failover, replan or final error reply.
+type RetryAttempt struct {
+	// Layer names the retry decision point:
+	//   - "same":     same-candidate transient retry (last candidate or spentAfter)
+	//   - "failover": another candidate is left (in-place retry vs failover vs abort)
+	//   - "replan":   all tried candidates failed; pause and try again
+	//   - "network":  connection-layer failure (unreached / no reply / reset / timeout)
+	//   - "codex":    Codex dedicated backend (/responses) retry
+	//   - "final":    no retry or failover left; outgoing error status may be remapped
+	Layer         string        `json:"layer"`
+	Status        int           `json:"status"` // HTTP status, or 0 for a transport error before status
+	Error         string        `json:"error"`
+	RetryAfterMs  int64         `json:"retryAfterMs,omitempty"`
+	Attempt       int           `json:"attempt"`       // 0-based retry count in this layer
+	TotalAttempts int           `json:"totalAttempts"` // total retries already taken in this request
+	ElapsedMs     int64         `json:"elapsedMs"`
+	TotalWaitMs   int64         `json:"totalWaitMs"`
+	Candidate     int           `json:"candidate"`
+	Candidates    int           `json:"candidates"`
+	Remaining     int           `json:"remaining"`
+	IsGroup       bool          `json:"isGroup"`
+	Stream        bool          `json:"stream"`
+	StreamStarted bool          `json:"streamStarted"` // true once reply body began reaching the client
+	HeadersSent   bool          `json:"headersSent,omitempty"`
+	RoutedThere   bool          `json:"routedThere,omitempty"`
+	Provider      To            `json:"provider"`
+	Semantic      RetrySemantic `json:"semantic"`
+	DefaultRetry  bool          `json:"defaultRetry"`
+	DefaultAction string        `json:"defaultAction,omitempty"` // "retry", "failover", "abort", "none"
+	DefaultWaitMs int64         `json:"defaultWaitMs,omitempty"`
+}
+
+// RetrySemantic is magpie's built-in classification of a failed try so a
+// middleware can keep magpie's non-transient exclusions by default or
+// override them.
+type RetrySemantic struct {
+	Failure    string `json:"failure,omitempty"`
+	Retryable  bool   `json:"retryable"`
+	Transient  bool   `json:"transient"`
+	Network    bool   `json:"network,omitempty"`
+	Protected  bool   `json:"protected,omitempty"`
+	Refused    bool   `json:"refused,omitempty"`
+	TurnedAway bool   `json:"turnedAway,omitempty"`
+	SignInLost bool   `json:"signInLost,omitempty"`
+	Quota      bool   `json:"quota,omitempty"`
+	Credit     bool   `json:"credit,omitempty"`
+	Walled     bool   `json:"walled,omitempty"`
+	Restricted bool   `json:"restricted,omitempty"`
+	Queued     bool   `json:"queued,omitempty"`
+	Overflow   bool   `json:"overflow,omitempty"`
+}
+
+// RetryDecision is what a middleware's onRetry returned, or nil to leave
+// the decision to magpie's default.
+type RetryDecision struct {
+	Action string `json:"action,omitempty"` // "retry", "failover", "abort", or ""
+	Retry  *bool  `json:"retry,omitempty"`
+	WaitMs *int64 `json:"waitMs,omitempty"`
+	Status int    `json:"status,omitempty"` // outgoing error status remap (400..599)
+	Rest   *bool  `json:"rest,omitempty"`   // whether the failing candidate rests on failover
+	By     string `json:"-"`                // middleware name that made the decision
+}
+
+// Retries is a Run that can decide retry, failover, replan and outgoing
+// error status remapping (onRetry).
+type Retries interface {
+	HasRetry() bool
+	Retry(a RetryAttempt) *RetryDecision
 }
 
 // Masker masks what magpie sends to a vendor and puts the values back in

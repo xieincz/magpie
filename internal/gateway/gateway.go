@@ -4349,7 +4349,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var busyNow []busyTry  // the members of this round that failed so
 	rounds := 0            // the rounds they were asked again in
 	var waitFrom time.Time // when every member had first failed so
-	refusals := 0          // the tries the safety filter refused so
+	rt := newRetryTracker(r.Context(), start)
+	refusals := 0 // the tries the safety filter refused so
 	// a reply passed through whose reasoning looped before it said a word,
 	// asked again (loopReasks); reasked, the times a translated one was
 	// asked again in place, tries the route doesn't list (#2436)
@@ -4464,6 +4465,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 	}()
 	for i := 0; i < len(cands); i++ {
+		if rt != nil {
+			rt.networkDecided = false
+		}
 		if failedRow != nil {
 			failedRow()
 			failedRow = nil
@@ -4782,7 +4786,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// for it (review.go)
 		reviewed := !pass && reviewsAfter(cands, i, reviewer)
 		hw := newHoldWriter(w, kept.sent || !pass && (!last || len(briefLeft) > 0 || len(strictLeft) > 0 || again < max(lastRetries, rateRetries) || other != nil || autoPicks(c) && repicked < 2 ||
-			patience > 0 && rounds < replanRounds && (waitFrom.IsZero() || time.Since(waitFrom) < patience) || wantWhole || reviewed))
+			patience > 0 && rounds < replanRounds && (waitFrom.IsZero() || time.Since(waitFrom) < patience) || wantWhole || reviewed || rt.active()))
 		// a compaction's summary is held to its end, for a cut or an
 		// error halfway to go to the next candidate (#2274)
 		hw.wantWhole = (wantWhole || reviewed) && !pass
@@ -6202,7 +6206,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				protected = true
 			}
 		}
-		if !hw.passing && !hw.refused && hw.failed() && unreached(c, hw.code(), hw.errBody()) {
+		netFail := !hw.passing && !hw.refused && hw.failed() && isNetworkFailure(hw.code(), hw.errBody())
+		if netFail && (unreached(c, hw.code(), hw.errBody()) || rt.active()) {
 			// the account's request got no reply, its connection to the
 			// vendor's host broken or never made (unreached.go): the way
 			// there failed, not the account, and nobody rests
@@ -6214,30 +6219,112 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// across six ChatGPT accounts on EOF, each rested in turn).
 			// Another member that goes another way still is; none left,
 			// the agent is told
+			isUnreached := unreached(c, hw.code(), hw.errBody())
 			route := wayOf(c)
-			unreachedAsked[route]++
-			if unreachedAsked[route] <= lastRetries && hw.mayAskAgain() {
-				if other == nil {
-					other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			defWait := retryPause
+			defRetry := isUnreached && unreachedAsked[route] < lastRetries && hw.mayAskAgain()
+			defAction := "none"
+			if defRetry {
+				defAction = "retry"
+			} else if !last {
+				defAction = "failover"
+			} else if !isUnreached {
+				if w, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !signInLost && !hw.turnedAway && waitFrom.IsZero() && hw.mayAskAgain() {
+					defRetry = true
+					defAction = "retry"
+					defWait = w
 				}
-				// and not asked once more as the conversation's own
-				// (keptAgain)
-				keptAsked = true
-				try.Fail = failUnreached
-				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-				skipped = append(skipped, c.label()+": "+call.Error)
-				select {
-				case <-time.After(retryPause):
-				case <-r.Context().Done():
-				}
-				i--
-				continue
 			}
-			cands = append(cands[:i+1:i+1], offRoute(cands[i+1:], route)...)
-			busyNow = offRouteBusy(busyNow, route)
-			small, smallW = offRouteWeighed(small, smallW, route)
-			last = i == len(cands)-1
-			protected = true
+			var dec *gwmw.RetryDecision
+			if rt.active() {
+				dec = rt.ask(gwmw.RetryAttempt{
+					Layer:         "network",
+					Status:        hw.code(),
+					Error:         call.Error,
+					RetryAfterMs:  retryAfterSaid(hw.header, time.Now()).Milliseconds(),
+					Attempt:       rt.layerAttempts["network"],
+					Candidate:     i,
+					Candidates:    len(cands),
+					Remaining:     max(len(cands)-1-i, 0),
+					IsGroup:       isGroup,
+					Stream:        streams,
+					StreamStarted: !hw.mayAskAgain(),
+					HeadersSent:   kept.sent,
+					RoutedThere:   routedThere(hw.header),
+					Provider:      toOf(c),
+					Semantic:      semanticOf(c, hw.code(), hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, true),
+					DefaultRetry:  defRetry,
+					DefaultAction: defAction,
+					DefaultWaitMs: defWait.Milliseconds(),
+				})
+			}
+			if dec != nil {
+				retry, abort := rt.shouldRetry(dec, defRetry, hw.mayAskAgain())
+				if abort {
+					rt.aborted = true
+					rt.networkDecided = true
+					cands = cands[: i+1 : i+1]
+					last = true
+				} else if retry {
+					wait := rt.resolveWait(dec, defWait)
+					rt.recordAttempt("network", wait)
+					if other == nil {
+						other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+					}
+					if isUnreached {
+						unreachedAsked[route]++
+						keptAsked = true
+						try.Fail = failUnreached
+					} else {
+						again++
+						try.Fail = failureOf(c, hw.code(), hw.errBody())
+					}
+					try.Again = wait.Milliseconds()
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error)
+					if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+						i--
+						continue
+					}
+					call.Status, call.Error = canceled(r.Context())
+					try.Gone = true
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					break
+				} else {
+					rt.networkDecided = true
+					if isUnreached && dec.Action != "failover" {
+						cands = append(cands[:i+1:i+1], offRoute(cands[i+1:], route)...)
+						busyNow = offRouteBusy(busyNow, route)
+						small, smallW = offRouteWeighed(small, smallW, route)
+						last = i == len(cands)-1
+						protected = true
+					}
+				}
+			} else if isUnreached {
+				unreachedAsked[route]++
+				if unreachedAsked[route] <= lastRetries && hw.mayAskAgain() {
+					if other == nil {
+						other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+					}
+					// and not asked once more as the conversation's own
+					// (keptAgain)
+					keptAsked = true
+					try.Fail = failUnreached
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error)
+					select {
+					case <-time.After(retryPause):
+					case <-r.Context().Done():
+					}
+					i--
+					continue
+				}
+				cands = append(cands[:i+1:i+1], offRoute(cands[i+1:], route)...)
+				busyNow = offRouteBusy(busyNow, route)
+				small, smallW = offRouteWeighed(small, smallW, route)
+				last = i == len(cands)-1
+				protected = true
+			}
 		}
 		if !hw.passing && !hw.refused && hw.failed() && riskRefused(c, hw.code(), hw.header, hw.errBody()) {
 			// the vendor's risk control restricted the account (WorkBuddy's
@@ -6282,22 +6369,66 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			break
 		}
 		planAgain = 0
-		if wait, ok := passing(hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && hw.failed() && spentAfter(cands[i+1:]) {
+		if !last && hw.failed() && spentAfter(cands[i+1:]) {
 			// the others left are out of their allowance (Discord, waroy: a
 			// Codex account run out, Grok busy a moment): this one is the
 			// last that may answer, and is tried again as the last is
-			try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			skipped = append(skipped, c.label()+": "+call.Error)
-			again++
-			if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
-				i--
-				continue
+			defWait, defPass := passing(hw.code(), hw.header, hw.errBody(), again)
+			defRetry := defPass && !protected && hw.mayAskAgain()
+			var dec *gwmw.RetryDecision
+			retry, abort := defRetry, false
+			if rt.active() && !rt.networkDecided {
+				defAction := "failover"
+				if defRetry {
+					defAction = "retry"
+				}
+				dec = rt.ask(gwmw.RetryAttempt{
+					Layer:         "same",
+					Status:        hw.code(),
+					Error:         call.Error,
+					RetryAfterMs:  retryAfterSaid(hw.header, time.Now()).Milliseconds(),
+					Attempt:       rt.layerAttempts["same"],
+					Candidate:     i,
+					Candidates:    len(cands),
+					Remaining:     max(len(cands)-1-i, 0),
+					IsGroup:       isGroup,
+					Stream:        streams,
+					StreamStarted: !hw.mayAskAgain(),
+					HeadersSent:   kept.sent,
+					RoutedThere:   routedThere(hw.header),
+					Provider:      toOf(c),
+					Semantic:      semanticOf(c, hw.code(), hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, netFail),
+					DefaultRetry:  defRetry,
+					DefaultAction: defAction,
+					DefaultWaitMs: defWait.Milliseconds(),
+				})
+				retry, abort = rt.shouldRetry(dec, defRetry, hw.mayAskAgain())
+			} else if rt.active() && rt.networkDecided {
+				retry = false
 			}
-			call.Status, call.Error = canceled(r.Context())
-			try.Gone = true
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			break
+			if abort {
+				rt.aborted = true
+				cands = cands[: i+1 : i+1]
+				last = true
+			} else if retry {
+				wait := defWait
+				if rt.active() {
+					wait = rt.resolveWait(dec, defWait)
+					rt.recordAttempt("same", wait)
+				}
+				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				skipped = append(skipped, c.label()+": "+call.Error)
+				again++
+				if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+					i--
+					continue
+				}
+				call.Status, call.Error = canceled(r.Context())
+				try.Gone = true
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				break
+			}
 		}
 		if !last && hw.failed() && codexReset(hw.code(), hw.errBody()) {
 			// ChatGPT closed the connection before answering a large
@@ -6483,53 +6614,111 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			continue
 		}
-		if wait, ok := keptAgain(aff, c, hw, keptAsked); ok && !last && !kept.tooQuiet(wait) {
-			// the one the conversation is kept on, for what its vendor
-			// cached of it, failed a way that passes — overloaded, a 5xx,
-			// timed out, not a rate limit, quota or sign-in: it is asked
-			// once more after a moment, without resting, before the
-			// conversation moves and the next one is sent it all uncached
-			// (jiabubu on Discord: a channel that errs once and is back a
-			// moment later had the conversation moved off it at once)
-			keptAsked = true
-			try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
-			try.Kept = true
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			skipped = append(skipped, c.label()+": "+call.Error)
-			select {
-			case <-time.After(wait):
-				i--
-				continue
-			case <-r.Context().Done():
-				call.Status, call.Error = canceled(r.Context())
-				try.Gone = true
-				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			}
-			break
-		}
 		if !last && hw.failed() {
-			if f := failure(hw.code(), hw.errBody()); other == nil && f != failQuota && f != failCredit {
-				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			keptWait, keptOK := keptAgain(aff, c, hw, keptAsked)
+			keptReady := keptOK && !kept.tooQuiet(keptWait)
+			defAction := "failover"
+			defWait := time.Duration(0)
+			if keptReady {
+				defAction = "retry"
+				defWait = keptWait
 			}
-			var rest Rest
-			if hw.modelState {
-				// WorkBuddy's 400 11133, its code gone from the body
-				// told in the agent's shape: nobody rests (wbModelState)
-				rest = modelMoment(failureOf(c, hw.code(), hw.errBody()), hw.code(), time.Now())
+			var dec *gwmw.RetryDecision
+			action := defAction
+			if rt.active() {
+				dec = rt.ask(gwmw.RetryAttempt{
+					Layer:         "failover",
+					Status:        hw.code(),
+					Error:         call.Error,
+					RetryAfterMs:  retryAfterSaid(hw.header, time.Now()).Milliseconds(),
+					Attempt:       rt.candRetries[rt.candKey(c)],
+					Candidate:     i,
+					Candidates:    len(cands),
+					Remaining:     max(len(cands)-1-i, 0),
+					IsGroup:       isGroup,
+					Stream:        streams,
+					StreamStarted: !hw.mayAskAgain(),
+					HeadersSent:   kept.sent,
+					RoutedThere:   routedThere(hw.header),
+					Provider:      toOf(c),
+					Semantic:      semanticOf(c, hw.code(), hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, netFail),
+					DefaultRetry:  keptReady,
+					DefaultAction: defAction,
+					DefaultWaitMs: defWait.Milliseconds(),
+				})
+				action = rt.resolveFailoverAction(dec, defAction, hw.mayAskAgain())
+			}
+			if action == "retry" {
+				wait := defWait
+				if rt.active() {
+					wait = rt.resolveWait(dec, defWait)
+				}
+				if !kept.tooQuiet(wait) && !kept.outlives(wait) {
+					if keptReady {
+						// the one the conversation is kept on, for what its vendor
+						// cached of it, failed a way that passes — overloaded, a 5xx,
+						// timed out, not a rate limit, quota or sign-in: it is asked
+						// once more after a moment, without resting, before the
+						// conversation moves and the next one is sent it all uncached
+						keptAsked = true
+						try.Kept = true
+					}
+					if rt.active() {
+						rt.recordAttempt("failover", wait)
+						rt.candRetries[rt.candKey(c)]++
+					}
+					try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error)
+					if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+						i--
+						continue
+					}
+					call.Status, call.Error = canceled(r.Context())
+					try.Gone = true
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					break
+				}
+				action = "failover"
+			}
+			if action == "abort" {
+				if rt != nil {
+					rt.aborted = true
+				}
+				cands = cands[: i+1 : i+1]
+				last = true
 			} else {
-				rest = s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+				if f := failure(hw.code(), hw.errBody()); other == nil && f != failQuota && f != failCredit {
+					other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+				}
+				skipRest := dec != nil && dec.Rest != nil && !*dec.Rest
+				var rest Rest
+				if skipRest {
+					try.Fail = failureOf(c, hw.code(), hw.errBody())
+				} else {
+					if hw.modelState {
+						// WorkBuddy's 400 11133, its code gone from the body
+						// told in the agent's shape: nobody rests (wbModelState)
+						rest = modelMoment(failureOf(c, hw.code(), hw.errBody()), hw.code(), time.Now())
+					} else {
+						rest = s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+					}
+					try.Fail, try.Rest = rest.Why, &rest
+				}
+				at := -1
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1], at = try, len(t.Tries)-1 })
+				if !skipRest && (plain403 || words5xx != "") {
+					forbade = append(forbade, forbidden{c: c, rest: rest, try: at, words: words5xx})
+				}
+				skipped = append(skipped, c.label()+": "+call.Error)
+				if waitsOf(c.patience, patienceFallback) > 0 && !hw.turnedAway && busyFor(c, hw.code(), hw.errBody()) && !routedThere(hw.header) {
+					busyNow = noteBusy(busyNow, c, hw.header)
+				}
+				if rt.active() && !hw.turnedAway && !routedThere(hw.header) {
+					rt.noteReplanPool(c, hw.header)
+				}
+				continue
 			}
-			try.Fail, try.Rest = rest.Why, &rest
-			at := -1
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1], at = try, len(t.Tries)-1 })
-			if plain403 || words5xx != "" {
-				forbade = append(forbade, forbidden{c: c, rest: rest, try: at, words: words5xx})
-			}
-			skipped = append(skipped, c.label()+": "+call.Error)
-			if waitsOf(c.patience, patienceFallback) > 0 && !hw.turnedAway && busyFor(c, hw.code(), hw.errBody()) && !routedThere(hw.header) {
-				busyNow = noteBusy(busyNow, c, hw.header)
-			}
-			continue
 		}
 		// (a plain provider's: not ChatGPT's reset of a large request,
 		// which Codex is told at its 503 with what may help, as Codex's
@@ -6545,43 +6734,100 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// (spentAfter) and the agent is told theirs
 		lastSpent := last && isGroup && len(busyNow) > 0 && !hw.passing && hw.failed() && !busyFor(c, hw.code(), hw.errBody()) &&
 			slices.Contains([]string{failQuota, failCredit}, failure(hw.code(), hw.errBody())) && !spentAfter([]candidate{c})
-		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
-			(isGroup || !codexReset(hw.code(), hw.errBody())) &&
-			(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && !same) {
-			// every member has failed, each in a way that passes — busy,
-			// overloaded, rate limited for a moment — with nothing of a
-			// reply sent: after a pause, longer each round and no shorter
-			// than a Retry-After, those back by then are asked again in
-			// turn, while each member's Patience for the request lasts
-			// (#1418: Codex's turn ended on server_is_overloaded, to be
-			// told "continue" by hand; #2410: a nested group's own).
-			// Another member busy too, this one isn't asked again alone
-			// first, as the last one left is: they take turns. The
-			// patience is counted from the first time every member had
-			// failed, when the agent would have had the error
-			if waitFrom.IsZero() {
-				waitFrom = time.Now()
-			}
-			if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) {
-				// (another magpie's routed answer isn't asked again:
-				// its own patience had its turn, routedThere)
-				busyNow = noteBusy(busyNow, c, hw.header)
-			}
-			// nor once Codex would hang up in the pause, for want of an
-			// event (agentQuietMost): it has the error instead
-			memberWait := waitsOf(c.patience, patienceFallback)
-			if memberWait == 0 {
-				memberWait = patience
-			}
-			if next, wait, ok := replan(busyNow, rounds, waitFrom, patienceFallback); ok && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+		if rt.active() && last && !hw.passing && hw.failed() && !rt.aborted {
+			runReplan := func() (cont, stop bool) {
+				if rt.replanDeclined {
+					return false, false
+				}
+				_, sameDefault := passingFor(c, hw.code(), hw.header, hw.errBody(), again)
+				replanCond := patience > 0 && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused &&
+					(busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
+					(isGroup || !codexReset(hw.code(), hw.errBody())) &&
+					(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && !sameDefault)
+				var defNext []candidate
+				var defWait time.Duration
+				defRetry := false
+				if replanCond {
+					provFrom := waitFrom
+					if provFrom.IsZero() {
+						provFrom = time.Now()
+					}
+					provBusy := append([]busyTry(nil), busyNow...)
+					if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) {
+						provBusy = noteBusy(provBusy, c, hw.header)
+					}
+					if next, w, ok := replan(provBusy, rounds, provFrom, patienceFallback); ok && !kept.tooQuiet(w) && !kept.outlives(w) {
+						defNext, defWait, defRetry = next, w, true
+					}
+				}
+				fallbackWait := defWait
+				if fallbackWait == 0 {
+					fallbackWait = min(retryPause<<(rounds+1), replanLongest())
+				}
+				defAction := "none"
+				if defRetry {
+					defAction = "retry"
+				}
+				dec := rt.ask(gwmw.RetryAttempt{
+					Layer:         "replan",
+					Status:        hw.code(),
+					Error:         call.Error,
+					RetryAfterMs:  retryAfterSaid(hw.header, time.Now()).Milliseconds(),
+					Attempt:       rt.layerAttempts["replan"],
+					Candidate:     i,
+					Candidates:    len(cands),
+					Remaining:     0,
+					IsGroup:       isGroup,
+					Stream:        streams,
+					StreamStarted: !hw.mayAskAgain(),
+					HeadersSent:   kept.sent,
+					RoutedThere:   routedThere(hw.header),
+					Provider:      toOf(c),
+					Semantic:      semanticOf(c, hw.code(), hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, netFail),
+					DefaultRetry:  defRetry,
+					DefaultAction: defAction,
+					DefaultWaitMs: fallbackWait.Milliseconds(),
+				})
+				retry, abort := rt.shouldRetry(dec, defRetry, hw.mayAskAgain())
+				if abort {
+					rt.aborted = true
+					return false, false
+				}
+				if !retry {
+					if dec != nil {
+						rt.replanDeclined = true
+					}
+					return false, false
+				}
+				next := defNext
+				explicitRetry := dec != nil && (dec.Action == "retry" || (dec.Retry != nil && *dec.Retry))
+				if len(next) == 0 || (explicitRetry && len(rt.replanPool) > len(busyNow)) {
+					next = rt.replanCandidates(busyNow, c, hw.header, !lastSpent && !routedThere(hw.header))
+				}
+				if len(next) == 0 {
+					return false, false
+				}
+				wait := rt.resolveWait(dec, fallbackWait)
+				if kept.tooQuiet(wait) || kept.outlives(wait) {
+					return false, false
+				}
+				if waitFrom.IsZero() {
+					waitFrom = time.Now()
+				}
+				memberWait := waitsOf(c.patience, patienceFallback)
+				if memberWait == 0 {
+					memberWait = patience
+				}
+				rt.recordAttempt("replan", wait)
+				rt.replanDeclined = false
+				rt.replanPool = nil
+				clear(rt.candRetries)
 				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
 				if lastSpent {
 					rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
 					try.Fail, try.Rest = rest.Why, &rest
 				}
 				if isGroup {
-					// a plain provider's is told as the last one left
-					// asked again: it has no members taking turns
 					try.Replan, try.Patience = len(next), int(memberWait/time.Second)
 				}
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
@@ -6589,6 +6835,168 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				rounds, busyNow = rounds+1, nil
 				if pauseAlive(r.Context(), w, kept, streams, start, wait, readdressedOf(next)) {
 					cands = append(cands[:i+1:i+1], next...)
+					return true, false
+				}
+				call.Status, call.Error = canceled(r.Context())
+				try.Gone = true
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				return false, true
+			}
+			runSame := func() (cont, stop bool) {
+				if rt.networkDecided || !waitFrom.IsZero() {
+					return false, false
+				}
+				defWait, defPass := passingFor(c, hw.code(), hw.header, hw.errBody(), again)
+				defRetry := defPass && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused &&
+					!kept.tooQuiet(defWait) && !kept.outlives(defWait) && hw.mayAskAgain()
+				fallbackWait := defWait
+				if fallbackWait == 0 {
+					fallbackWait = retryPause << min(again, 5)
+				}
+				defAction := "none"
+				if defRetry {
+					defAction = "retry"
+				}
+				dec := rt.ask(gwmw.RetryAttempt{
+					Layer:         "same",
+					Status:        hw.code(),
+					Error:         call.Error,
+					RetryAfterMs:  retryAfterSaid(hw.header, time.Now()).Milliseconds(),
+					Attempt:       rt.layerAttempts["same"],
+					Candidate:     i,
+					Candidates:    len(cands),
+					Remaining:     0,
+					IsGroup:       isGroup,
+					Stream:        streams,
+					StreamStarted: !hw.mayAskAgain(),
+					HeadersSent:   kept.sent,
+					RoutedThere:   routedThere(hw.header),
+					Provider:      toOf(c),
+					Semantic:      semanticOf(c, hw.code(), hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, netFail),
+					DefaultRetry:  defRetry,
+					DefaultAction: defAction,
+					DefaultWaitMs: fallbackWait.Milliseconds(),
+				})
+				retry, abort := rt.shouldRetry(dec, defRetry, hw.mayAskAgain())
+				if abort {
+					rt.aborted = true
+					return false, false
+				}
+				if !retry {
+					return false, false
+				}
+				wait := rt.resolveWait(dec, fallbackWait)
+				if kept.tooQuiet(wait) || kept.outlives(wait) {
+					return false, false
+				}
+				rt.recordAttempt("same", wait)
+				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				skipped = append(skipped, c.label()+": "+call.Error)
+				again++
+				if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+					i--
+					return true, false
+				}
+				call.Status, call.Error = canceled(r.Context())
+				try.Gone = true
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				return false, true
+			}
+			multiRound := len(busyNow) > 0 || len(rt.replanPool) > 0 || !waitFrom.IsZero()
+			canReplan := multiRound || isGroup || waitsOf(c.patience, patienceFallback) > 0
+			if multiRound {
+				if cont, stop := runReplan(); stop {
+					break
+				} else if cont {
+					continue
+				}
+				if !rt.aborted {
+					if cont, stop := runSame(); stop {
+						break
+					} else if cont {
+						continue
+					}
+				}
+			} else {
+				if cont, stop := runSame(); stop {
+					break
+				} else if cont {
+					continue
+				}
+				if !rt.aborted && !rt.networkDecided && canReplan {
+					if cont, stop := runReplan(); stop {
+						break
+					} else if cont {
+						continue
+					}
+				}
+			}
+		} else if !rt.active() {
+			if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
+				(isGroup || !codexReset(hw.code(), hw.errBody())) &&
+				(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && !same) {
+				// every member has failed, each in a way that passes — busy,
+				// overloaded, rate limited for a moment — with nothing of a
+				// reply sent: after a pause, longer each round and no shorter
+				// than a Retry-After, those back by then are asked again in
+				// turn, while each member's Patience for the request lasts
+				// (#1418: Codex's turn ended on server_is_overloaded, to be
+				// told "continue" by hand; #2410: a nested group's own).
+				// Another member busy too, this one isn't asked again alone
+				// first, as the last one left is: they take turns. The
+				// patience is counted from the first time every member had
+				// failed, when the agent would have had the error
+				if waitFrom.IsZero() {
+					waitFrom = time.Now()
+				}
+				if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) {
+					// (another magpie's routed answer isn't asked again:
+					// its own patience had its turn, routedThere)
+					busyNow = noteBusy(busyNow, c, hw.header)
+				}
+				// nor once Codex would hang up in the pause, for want of an
+				// event (agentQuietMost): it has the error instead
+				memberWait := waitsOf(c.patience, patienceFallback)
+				if memberWait == 0 {
+					memberWait = patience
+				}
+				if next, wait, ok := replan(busyNow, rounds, waitFrom, patienceFallback); ok && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+					try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
+					if lastSpent {
+						rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+						try.Fail, try.Rest = rest.Why, &rest
+					}
+					if isGroup {
+						// a plain provider's is told as the last one left
+						// asked again: it has no members taking turns
+						try.Replan, try.Patience = len(next), int(memberWait/time.Second)
+					}
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					skipped = append(skipped, c.label()+": "+call.Error)
+					rounds, busyNow = rounds+1, nil
+					if pauseAlive(r.Context(), w, kept, streams, start, wait, readdressedOf(next)) {
+						cands = append(cands[:i+1:i+1], next...)
+						continue
+					}
+					call.Status, call.Error = canceled(r.Context())
+					try.Gone = true
+					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+					break
+				}
+			}
+			if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+				// nobody else is left: the same one again, after a moment (not
+				// what Antigravity turned away: it turns it away again; nor
+				// once the group's patience is spent; nor an account whose
+				// sign-in is gone: a 502 of Claude Code's "Not logged in" was
+				// asked six times in a minute, gakiclin1 on X)
+				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				skipped = append(skipped, c.label()+": "+call.Error)
+				again++
+				if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
+					i--
 					continue
 				}
 				call.Status, call.Error = canceled(r.Context())
@@ -6597,27 +7005,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				break
 			}
 		}
-		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
-			// nobody else is left: the same one again, after a moment (not
-			// what Antigravity turned away: it turns it away again; nor
-			// once the group's patience is spent; nor an account whose
-			// sign-in is gone: a 502 of Claude Code's "Not logged in" was
-			// asked six times in a minute, gakiclin1 on X)
-			try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			skipped = append(skipped, c.label()+": "+call.Error)
-			again++
-			if pauseUntilReaddressed(r.Context(), wait, readdressedOf([]candidate{c})) {
-				i--
-				continue
-			}
-			call.Status, call.Error = canceled(r.Context())
-			try.Gone = true
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
-			break
-		}
 		// (not for one account pinned: the others weren't asked)
-		if !autoReset && pin == "" && last && other == nil && hw.failed() && !hw.passing && !hw.turnedAway && failure(hw.code(), hw.errBody()) == failQuota {
+		if !(rt != nil && rt.aborted) && !autoReset && pin == "" && last && other == nil && hw.failed() && !hw.passing && !hw.turnedAway && failure(hw.code(), hw.errBody()) == failQuota {
 			// everyone is out of their allowance: a Codex or Claude account
 			// the user lets spend its resets by itself, its week used up,
 			// spends one and is asked again
@@ -6637,7 +7026,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// the body is read for why last, once the try is known to have
 		// failed: a reply held whole that passed is the whole reply, and
 		// failure over a 24MB one held its client past its timeout
-		if last && len(small) > 0 && pin == "" && (other == nil || upstreamDown(other.Status, []byte(other.Error))) && hw.failed() && !hw.passing && !hw.turnedAway && !hw.refused && !outgrew &&
+		if !(rt != nil && rt.aborted) && last && len(small) > 0 && pin == "" && (other == nil || upstreamDown(other.Status, []byte(other.Error))) && hw.failed() && !hw.passing && !hw.turnedAway && !hw.refused && !outgrew &&
 			(try.Fail == failQuota || try.Fail == failCredit ||
 				slices.Contains([]string{failQuota, failCredit}, failure(hw.code(), hw.errBody())) ||
 				upstreamDown(hw.code(), hw.errBody())) {
@@ -6719,6 +7108,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			}
 		}
+		remappedCallStatus := 0
+		remapStatus := func(status int, errText string) int {
+			if !rt.active() || status < http.StatusBadRequest || !hw.mayAskAgain() {
+				return status
+			}
+			mapped := rt.finalStatus(status, errText, hw.header, toOf(c),
+				semanticOf(c, status, hw.header, hw.errBody(), protected, hw.refused, hw.turnedAway, signInLost, netFail),
+				isGroup, streams, !hw.mayAskAgain(), kept.sent, routedThere(hw.header), i, len(cands))
+			if mapped != status {
+				remappedCallStatus = mapped
+			}
+			return mapped
+		}
 		if hw.refused && !hw.passing && from == provider.Anthropic && hw.handBack() {
 			// nobody is left, and the agent speaks Anthropic's Messages:
 			// it has the refusal as the vendor said it, stop_reason
@@ -6730,14 +7132,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// request it shouldn't send again as it is, not handed an empty
 			// reply it would ask again for, paying for each
 			// told with the vendor's own words first (refusalTold)
-			failTo(w, kept, from, refusedStatus, refusalTold(c.p, c.model, hw.status, call.Usage.RequestID, hw.failMsg, c.p.IsPlugin()))
+			st := remapStatus(refusedStatus, call.Error)
+			failTo(w, kept, from, st, refusalTold(c.p, c.model, hw.status, call.Usage.RequestID, hw.failMsg, c.p.IsPlugin()))
 		} else if hw.turnedAway && hw.failed() {
 			// nobody is left to answer what Antigravity turned away: the
 			// agent is told why, at a status it doesn't retry, not the 429
 			// it would ask again for ten times over, each turned away the
 			// same (#1425). The account isn't at fault, and doesn't rest
 			call.Status = turnedAwayStatus
-			failTo(w, kept, from, call.Status, call.Error)
+			st := remapStatus(call.Status, call.Error)
+			failTo(w, kept, from, st, call.Error)
 		} else if resort != nil && !hw.passing && hw.code() >= 400 && !outgrew && hw.code() != http.StatusRequestEntityTooLarge && !overflowed(hw.code(), wordsOf(hw.errBody())) {
 			// the members left out as too small, asked as the last resort,
 			// failed otherwise than as too small for the request: a shorter
@@ -6750,6 +7154,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			call.Status, call.Error, call.Usage.ErrType = resort.Status, resort.Error, resort.errType
 			s.trace.update(tr, func(t *Route) { t.Fail = toldFail(resort) })
+			st := remapStatus(call.Status, call.Error)
+			call.Status = st
 			failTo(w, kept, from, call.Status, call.Error)
 			break
 		} else if f := failure(call.Status, []byte(call.Error)); other != nil && !hw.passing && call.Status >= 400 && (f == failQuota || f == failCredit) {
@@ -6765,28 +7171,47 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// overload being the quota (蛋仔 on Discord)
 			call.Status, call.Error, call.Usage.ErrType = other.Status, other.Error, other.errType
 			s.trace.update(tr, func(t *Route) { t.Fail = toldFail(other) })
+			st := remapStatus(call.Status, call.Error)
+			call.Status = st
 			failTo(w, kept, from, call.Status, call.Error)
 			break
 		} else if outgrew {
 			// in the agent's own words for it, for it to compact
-			failTo(w, kept, from, call.Status, hw.failMsg)
+			st := remapStatus(call.Status, hw.failMsg)
+			failTo(w, kept, from, st, hw.failMsg)
 		} else if !hw.passing && hw.code() == http.StatusRequestEntityTooLarge {
 			// No member left took the body; only now add the byte-limit hint.
-			failTo(w, kept, from, call.Status, call.Error)
+			st := remapStatus(call.Status, call.Error)
+			failTo(w, kept, from, st, call.Error)
 		} else if !hw.passing && hw.code() >= 400 && kept.compactsInStream(call.Status, call.Error) {
 			// the vendor said the conversation is past the model's window:
 			// Codex is told in its stream, the one place it compacts on it
-			failTo(w, kept, from, call.Status, call.Error)
+			st := remapStatus(call.Status, call.Error)
+			failTo(w, kept, from, st, call.Error)
 		} else {
-			var back time.Time
-			if from == provider.Anthropic && last && !pass && !hw.passing && !kept.sent && hw.status == http.StatusTooManyRequests && (held || try.Rest != nil) && len(pl.held) == 0 && len(pl.capped) == 0 {
-				// Include candidates probeLeft did not ask again, as well as
-				// those added to the walk later. Each must be known spent.
-				back = quotaResetBack(time.Now(), all, cands)
+			sentRemapped := false
+			if !hw.passing && hw.code() >= http.StatusBadRequest && hw.mayAskAgain() {
+				orig := hw.code()
+				if mapped := remapStatus(orig, call.Error); mapped != orig {
+					if hw.status >= http.StatusBadRequest {
+						hw.status = mapped
+					} else {
+						failTo(w, kept, from, mapped, call.Error)
+						sentRemapped = true
+					}
+				}
 			}
-			hw.releaseWithQuotaReset(back)
-			if hw.passing {
-				clientResponseID = call.Usage.ResponseID
+			if !sentRemapped {
+				var back time.Time
+				if from == provider.Anthropic && last && !pass && !hw.passing && !kept.sent && hw.status == http.StatusTooManyRequests && (held || try.Rest != nil) && len(pl.held) == 0 && len(pl.capped) == 0 {
+					// Include candidates probeLeft did not ask again, as well as
+					// those added to the walk later. Each must be known spent.
+					back = quotaResetBack(time.Now(), all, cands)
+				}
+				hw.releaseWithQuotaReset(back)
+				if hw.passing {
+					clientResponseID = call.Usage.ResponseID
+				}
 			}
 		}
 		if call.Status < 400 && call.Error != "" && r.Context().Err() == nil {
@@ -6914,6 +7339,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// spent allowance read as "an error another account wouldn't fix")
 		try.Passed = pass && !last && try.Fail != ""
 		s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+		if remappedCallStatus >= http.StatusBadRequest {
+			call.Status = remappedCallStatus
+		}
 		break
 	}
 	if len(skipped) > 0 {

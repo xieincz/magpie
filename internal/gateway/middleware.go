@@ -70,6 +70,9 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 		if t, ok := run.(gwmw.Accounts); ok {
 			runs.accounts = append(runs.accounts, t)
 		}
+		if t, ok := run.(gwmw.Retries); ok && t.HasRetry() {
+			runs.retries = append(runs.retries, t)
+		}
 		var turned *gwmw.Reject
 		body, turned = run.Request(body)
 		waited()
@@ -81,7 +84,7 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 		w, done = run.Wrap(w)
 		defer done()
 	}
-	if len(runs.tried) > 0 || len(runs.accounts) > 0 {
+	if len(runs.tried) > 0 || len(runs.accounts) > 0 || len(runs.retries) > 0 {
 		r = r.WithContext(context.WithValue(r.Context(), triedKey{}, runs))
 	}
 	s.serve(w, r, from, body)
@@ -91,10 +94,25 @@ type triedKey struct{}
 
 // mwRuns are the middleware of an agent's request that are asked again on
 // each try: tried change its body (onProvider), accounts may pass its
-// account over (onAccount).
+// account over (onAccount), and retries may decide retry, failover, replan
+// and outgoing error status remapping (onRetry).
 type mwRuns struct {
 	tried    []gwmw.Tried
 	accounts []gwmw.Accounts
+	retries  []gwmw.Retries
+}
+
+// hasRetry reports whether the request's middleware includes an active
+// onRetry hook.
+func hasRetry(ctx context.Context) bool {
+	runs, _ := ctx.Value(triedKey{}).(mwRuns)
+	return len(runs.retries) > 0
+}
+
+// retryRunsOf returns the active onRetry middleware runs on ctx.
+func retryRunsOf(ctx context.Context) []gwmw.Retries {
+	runs, _ := ctx.Value(triedKey{}).(mwRuns)
+	return runs.retries
 }
 
 // triedOn is body as it goes to model on p, in the agent's API: what each

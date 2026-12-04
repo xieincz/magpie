@@ -1665,6 +1665,11 @@ sent to, absent for a plugin's provider or one whose protocols go to
 different hosts; each try starts from what `onRequest` left), `onAccount(account, ctx)` each subscription account a try is
 about to go to (`account.ref` is an anonymous id, stable per install and
 per middleware; `{skip: true}` passes the account over for that request),
+`onRetry(attempt, ctx)` each failed try across the gateway's retry layers
+(`"same"`, `"replan"`, `"failover"`, `"network"`, `"codex"` and `"final"`,
+returning `{action?, retry?, waitMs?, status?, rest?}` or `undefined` to
+keep magpie's default; mid-stream failures after body output starts are
+never retried),
 `onEvent(event, ctx)` each
 event of a streamed reply and `onResponse(body, ctx)` a whole one, all in
 the agent's own API. A hook returns the changed object, or nothing to

@@ -172,8 +172,9 @@ kinds ([plugin guide](https://usemagpie.ai/docs/plugins)):
 - **Provider plugins**, OpenCode's `auth` hook or a pi package: a new
   source of models, such as a subscription magpie doesn't sign in to
   itself. They sign in, list models and make requests.
-- **Gateway middleware**: rewrites requests and replies as they pass
-  (`onRequest`, `onAccount`, `onProvider`, `onEvent`, `onResponse`).
+- **Gateway middleware**: rewrites requests, retry decisions and replies as
+  they pass (`onRequest`, `onAccount`, `onProvider`, `onRetry`, `onEvent`,
+  `onResponse`).
 
 A plugin can't add a row to the Agents page or write another app's
 config, so it is not how an app registers itself.

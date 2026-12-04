@@ -29,6 +29,7 @@ import (
 	"github.com/yetone/magpie/internal/claudeseal"
 	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/codexsummary"
+	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -1239,7 +1240,29 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	// fallbacks; nobody rests for it (夜松云 on Discord)
 	overload := r.Method == http.MethodPost && rest == "/responses" && base == provider.CodexBase && on == nil
 	streams := streamOf(body)
+	var rt *retryTracker
+	if r.Method == http.MethodPost && rest == "/responses" {
+		info := gwmw.Info{
+			Protocol: string(provider.Responses),
+			Model:    modelOf(body),
+			Stream:   streams,
+			Path:     r.URL.Path,
+			Agent:    agentOf(r),
+			Caller:   pluginCaller(r.Context()),
+		}
+		var endRT func()
+		rt, endRT = beginRetryRuns(r.Context(), info, start)
+		defer endRT()
+	}
 	kept := &keptAlive{proto: provider.Responses, told: start, streams: streams}
+	codexRemap := func(status int, errText string, header http.Header, errBody []byte, refused, netErr, streamStarted bool) int {
+		if !rt.active() || status < http.StatusBadRequest || streamStarted {
+			return status
+		}
+		return rt.finalStatus(status, errText, header, codexToOf(base, on, modelOf(body)),
+			codexSemanticOf(status, header, errBody, refused, netErr),
+			false, streams, streamStarted, kept.sent, false, 0, 1)
+	}
 	busyAgain := 0     // times the turn was asked again for an overload
 	var tried []string // what each of those said, for the request log
 	// a turn goes in the Routing view's live trace as the others do, to
@@ -1457,6 +1480,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	// the client that did, and the bytes it was passed
 	var readErr, writeErr error
 	var passed int64
+	writtenStatus := 0
 	relayedAcct := "" // magpie's ChatGPT account the turn went out on, if any
 	if rest == "/responses" && base != codexAPIBase {
 		// the account goes on its credits, its week used up: a reset it
@@ -1474,6 +1498,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		attempt, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		for tries := 0; ; tries++ {
+			edgeDecided := false
 			// a request asked again within the try (a reset spent, a
 			// dropped one, an item taken out) is its Before
 			var asking, asked, wrote atomic.Int64
@@ -1537,7 +1562,42 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			}
 			if err != nil {
 				msg := "OpenAI: " + err.Error()
-				if overload && busyAgain < lastRetries && droppedUnanswered(r.Context(), err) {
+				defRetry := overload && busyAgain < lastRetries && droppedUnanswered(r.Context(), err)
+				defWait := retryPause << min(busyAgain, 5)
+				if rt.active() && !rt.aborted {
+					defAction := "none"
+					if defRetry {
+						defAction = "retry"
+					}
+					dec := rt.ask(gwmw.RetryAttempt{
+						Layer:         "codex",
+						Status:        0,
+						Error:         msg,
+						Attempt:       rt.layerAttempts["codex"],
+						Candidate:     0,
+						Candidates:    1,
+						Remaining:     0,
+						Stream:        streams,
+						StreamStarted: false,
+						HeadersSent:   kept.sent,
+						Provider:      codexToOf(base, on, modelOf(body)),
+						Semantic:      codexSemanticOf(0, nil, nil, false, true),
+						DefaultRetry:  defRetry,
+						DefaultAction: defAction,
+						DefaultWaitMs: defWait.Milliseconds(),
+					})
+					retry, abort := rt.shouldRetry(dec, defRetry, r.Context().Err() == nil)
+					if abort {
+						rt.aborted = true
+					} else if retry {
+						wait := rt.resolveWait(dec, defWait)
+						rt.recordAttempt("codex", wait)
+						if !askAgain(502, msg, wait) {
+							return
+						}
+						continue
+					}
+				} else if !rt.active() && defRetry {
 					// the connection closed with nothing of a reply (a
 					// proxy's or ChatGPT's front's "EOF" on a fresh
 					// connection, which Go doesn't send again by itself):
@@ -1553,8 +1613,9 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				if rest == "/responses" {
 					msg = codexUnreached(modelOf(body), err)
 				}
-				failWith(502, msg)
-				end(502, msg, 0, 0)
+				outStatus := codexRemap(502, msg, nil, nil, false, true, false)
+				failWith(outStatus, msg)
+				end(outStatus, msg, 0, 0)
 				return
 			}
 			if on != nil {
@@ -1600,7 +1661,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 					}
 				}
 			}
-			if rest == "/responses" && base != codexAPIBase && edgeMayDrop(res.StatusCode, sent) && resets < lastRetries {
+			if rest == "/responses" && base != codexAPIBase && edgeMayDrop(res.StatusCode, sent) && (resets < lastRetries || rt.active() && !rt.aborted) {
 				// ChatGPT closed the connection before answering a large
 				// request, which often passes (#1628), or its front couldn't
 				// retry one that large (#2034): asked again after a moment,
@@ -1609,16 +1670,102 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				res.Body.Close()
 				res.Body = io.NopCloser(bytes.NewReader(head))
 				if edgeSaidDrop(res.StatusCode, head) {
-					wait := retryPause << resets
-					resets++
-					select {
-					case <-time.After(wait):
-						continue
-					case <-r.Context().Done():
+					defRetry := resets < lastRetries
+					defWait := retryPause << min(resets, 5)
+					if rt.active() {
+						defAction := "none"
+						if defRetry {
+							defAction = "retry"
+						}
+						dec := rt.ask(gwmw.RetryAttempt{
+							Layer:         "codex",
+							Status:        res.StatusCode,
+							Error:         provider.APIError(head, res.Status),
+							RetryAfterMs:  retryAfterSaid(res.Header, time.Now()).Milliseconds(),
+							Attempt:       rt.layerAttempts["codex"],
+							Candidate:     0,
+							Candidates:    1,
+							Remaining:     0,
+							Stream:        streams,
+							StreamStarted: false,
+							HeadersSent:   kept.sent,
+							Provider:      codexToOf(base, on, modelOf(body)),
+							Semantic:      codexSemanticOf(res.StatusCode, res.Header, head, false, true),
+							DefaultRetry:  defRetry,
+							DefaultAction: defAction,
+							DefaultWaitMs: defWait.Milliseconds(),
+						})
+						retry, abort := rt.shouldRetry(dec, defRetry, r.Context().Err() == nil)
+						if abort {
+							rt.aborted = true
+							edgeDecided = true
+						} else if retry {
+							wait := rt.resolveWait(dec, defWait)
+							rt.recordAttempt("codex", wait)
+							resets++
+							select {
+							case <-time.After(wait):
+								continue
+							case <-r.Context().Done():
+							}
+						} else {
+							edgeDecided = true
+						}
+					} else if defRetry {
+						wait := retryPause << resets
+						resets++
+						select {
+						case <-time.After(wait):
+							continue
+						case <-r.Context().Done():
+						}
 					}
 				}
 			}
-			if overload && busyAgain < lastRetries && res.StatusCode >= 400 {
+			if rt.active() && !rt.aborted && !edgeDecided && rest == "/responses" && res.StatusCode >= 400 {
+				msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+				res.Body.Close()
+				res.Body = io.NopCloser(bytes.NewReader(msg))
+				defWait, defPass := passing(res.StatusCode, res.Header, msg, busyAgain)
+				defRetry := overload && busyAgain < lastRetries && codexBusy(res.StatusCode, msg) && defPass
+				fallbackWait := defWait
+				if fallbackWait == 0 {
+					fallbackWait = retryPause << min(busyAgain, 5)
+				}
+				defAction := "none"
+				if defRetry {
+					defAction = "retry"
+				}
+				dec := rt.ask(gwmw.RetryAttempt{
+					Layer:         "codex",
+					Status:        res.StatusCode,
+					Error:         provider.APIError(msg, res.Status),
+					RetryAfterMs:  retryAfterSaid(res.Header, time.Now()).Milliseconds(),
+					Attempt:       rt.layerAttempts["codex"],
+					Candidate:     0,
+					Candidates:    1,
+					Remaining:     0,
+					Stream:        streams,
+					StreamStarted: false,
+					HeadersSent:   kept.sent,
+					Provider:      codexToOf(base, on, modelOf(body)),
+					Semantic:      codexSemanticOf(res.StatusCode, res.Header, msg, false, false),
+					DefaultRetry:  defRetry,
+					DefaultAction: defAction,
+					DefaultWaitMs: fallbackWait.Milliseconds(),
+				})
+				retry, abort := rt.shouldRetry(dec, defRetry, r.Context().Err() == nil)
+				if abort {
+					rt.aborted = true
+				} else if retry {
+					wait := rt.resolveWait(dec, fallbackWait)
+					rt.recordAttempt("codex", wait)
+					if !askAgain(res.StatusCode, provider.APIError(msg, res.Status), wait) {
+						return
+					}
+					continue
+				}
+			} else if !rt.active() && overload && busyAgain < lastRetries && res.StatusCode >= 400 {
 				// the backend too busy for the turn, said as its status
 				msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 				res.Body.Close()
@@ -1703,7 +1850,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			// its credits and resets looked at above, a 429 that names
 			// when the account is back holds it till then (codexHolds)
 			noteCodexHold(holdKey, res.StatusCode, res.Header, msg, relayOnCredits(on))
-			if overload && codexBusy(res.StatusCode, msg) && s.codexFallsBack(r, body) {
+			if !(rt != nil && rt.aborted) && overload && codexBusy(res.StatusCode, msg) && s.codexFallsBack(r, body) {
 				// still too busy once asked again: the fallbacks answer
 				said := provider.APIError(msg, res.Status)
 				handOn(res.StatusCode, said, 0)
@@ -1711,7 +1858,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				s.codexFallBack(w0, r, body0, kept)
 				return
 			}
-			if overload && codexAccountOut(res.StatusCode, msg) && s.codexFallsBack(r, body) {
+			if !(rt != nil && rt.aborted) && overload && codexAccountOut(res.StatusCode, msg) && s.codexFallsBack(r, body) {
 				// the account out of its allowance (its credits and resets
 				// looked at above): the fallbacks answer, as they do for a
 				// turn through magpie's accounts, rather than Codex handed
@@ -1727,13 +1874,14 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				// "Unknown error" alone (#409), or a web page Codex shows
 				// as its markup: said where the turn, or the compaction
 				// (outrageous_piglet on Discord), went
-				failWith(res.StatusCode, said)
+				outStatus := codexRemap(res.StatusCode, said, res.Header, msg, false, false, false)
+				failWith(outStatus, said)
 				if tr != nil {
 					s.record(Call{Route: routeOf(tr), Time: start, From: provider.Responses, To: provider.Responses, Model: modelOf(body),
-						Provider: "openai", Agent: callerOf(r).agent, Kind: callKind(r.Header), Status: res.StatusCode,
+						Provider: "openai", Agent: callerOf(r).agent, Kind: callKind(r.Header), Status: outStatus,
 						Millis: time.Since(start).Milliseconds(), Error: said, headers: headerLogOf(r.Context())})
 				}
-				end(res.StatusCode, said, 0, 0)
+				end(outStatus, said, 0, 0)
 				return
 			}
 		}
@@ -1743,7 +1891,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		// come, an error before them held for the turn to be asked again
 		out := w
 		var hw *holdWriter
-		if overload && streams && (busyAgain < lastRetries || kept.sent || s.codexFallsBack(r, body)) {
+		if (overload || rt.active()) && streams && (busyAgain < lastRetries || kept.sent || s.codexFallsBack(r, body) || rt.active()) {
 			hw = newHoldWriter(w, true)
 			hw.alive, hw.streams, hw.ctx, hw.stop = kept, true, r.Context(), cancel
 			// reasoning goes to Codex at once, as it always went
@@ -1761,7 +1909,12 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			out.Header().Set("Content-Type", "text/event-stream")
 		}
 		modelsEtag(out.Header())
-		out.WriteHeader(res.StatusCode)
+		writeStatus := res.StatusCode
+		if writeStatus >= http.StatusBadRequest && rt.active() {
+			writeStatus = codexRemap(writeStatus, provider.APIError(refusal, res.Status), res.Header, refusal, false, false, false)
+		}
+		writtenStatus = writeStatus
+		out.WriteHeader(writeStatus)
 		stopWatch := func() {}
 		if hw != nil {
 			stopWatch = hw.watch()
@@ -1814,7 +1967,55 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			break
 		}
 		hw.settle()
-		if hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexBusy(hw.failure, hw.errBody()) && r.Context().Err() == nil {
+		if rt.active() && !rt.aborted && hw.mayAskAgain() && hw.failure != 0 && !hw.refused && r.Context().Err() == nil {
+			said := "OpenAI: " + string(hw.errBody())
+			defWait, defPass := passing(hw.failure, res.Header, hw.errBody(), busyAgain)
+			defRetry := overload && codexBusy(hw.failure, hw.errBody()) && defPass
+			fallbackWait := defWait
+			if fallbackWait == 0 {
+				fallbackWait = retryPause << min(busyAgain, 5)
+			}
+			defAction := "none"
+			if defRetry {
+				defAction = "retry"
+			}
+			dec := rt.ask(gwmw.RetryAttempt{
+				Layer:         "codex",
+				Status:        hw.failure,
+				Error:         said,
+				RetryAfterMs:  retryAfterSaid(res.Header, time.Now()).Milliseconds(),
+				Attempt:       rt.layerAttempts["codex"],
+				Candidate:     0,
+				Candidates:    1,
+				Remaining:     0,
+				Stream:        streams,
+				StreamStarted: !hw.mayAskAgain(),
+				HeadersSent:   kept.sent,
+				Provider:      codexToOf(base, on, modelOf(body)),
+				Semantic:      codexSemanticOf(hw.failure, res.Header, hw.errBody(), hw.refused, false),
+				DefaultRetry:  defRetry,
+				DefaultAction: defAction,
+				DefaultWaitMs: fallbackWait.Milliseconds(),
+			})
+			retry, abort := rt.shouldRetry(dec, defRetry, hw.mayAskAgain())
+			if abort {
+				rt.aborted = true
+			} else if retry {
+				wait := rt.resolveWait(dec, fallbackWait)
+				rt.recordAttempt("codex", wait)
+				res.Body.Close()
+				if !askAgain(hw.failure, said, wait) {
+					return
+				}
+				continue
+			} else if overload && codexBusy(hw.failure, hw.errBody()) && s.codexFallsBack(r, body) {
+				res.Body.Close()
+				handOn(hw.failure, said, 0)
+				end(hw.failure, said, 0, 0)
+				s.codexFallBack(w0, r, body0, kept)
+				return
+			}
+		} else if !rt.active() && hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexBusy(hw.failure, hw.errBody()) && r.Context().Err() == nil {
 			// the backend too busy for the turn, said on its stream before
 			// any of the reply (#1418)
 			said := "OpenAI: " + string(hw.errBody())
@@ -1833,7 +2034,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				return
 			}
 		}
-		if hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexAccountOut(hw.failure, hw.errBody()) && r.Context().Err() == nil && s.codexFallsBack(r, body) {
+		if !(rt != nil && rt.aborted) && hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexAccountOut(hw.failure, hw.errBody()) && r.Context().Err() == nil && s.codexFallsBack(r, body) {
 			// the account out of its allowance, said on its stream before
 			// any of the reply: the fallbacks answer
 			said := "OpenAI: " + string(hw.errBody())
@@ -1843,17 +2044,29 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			s.codexFallBack(w0, r, body0, kept)
 			return
 		}
+		if rt.active() && hw.mayAskAgain() && hw.status < http.StatusBadRequest && hw.failure >= http.StatusBadRequest {
+			said := "OpenAI: " + string(hw.errBody())
+			if mapped := codexRemap(hw.failure, said, res.Header, hw.errBody(), hw.refused, false, false); mapped != hw.failure {
+				failWith(mapped, said)
+				end(mapped, said, 0, 0)
+				return
+			}
+		}
 		hw.release()
 		break
 	}
+	outStatus := res.StatusCode
+	if writtenStatus >= http.StatusBadRequest {
+		outStatus = writtenStatus
+	}
 	if sniff == nil {
 		if res.StatusCode >= 400 {
-			end(res.StatusCode, provider.APIError(refusal, res.Status), 0, 0)
+			end(outStatus, provider.APIError(refusal, res.Status), 0, 0)
 		}
 		return
 	}
 	call := Call{Time: start, From: provider.Responses, To: provider.Responses, Model: modelOf(body),
-		Provider: "openai", Agent: callerOf(r).agent, Kind: kind, Status: res.StatusCode,
+		Provider: "openai", Agent: callerOf(r).agent, Kind: kind, Status: outStatus,
 		Millis: time.Since(start).Milliseconds(), Fallback: resetNote, headers: headerLogOf(r.Context())}
 	if len(tried) > 0 {
 		// the overloads it was asked again for, before the one that answered

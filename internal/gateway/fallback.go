@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -3762,7 +3763,7 @@ func (h *holdWriter) scan() {
 		h.flow()
 		return
 	}
-	if (h.thinking || h.buffered || waiting || h.keptQuiet()) && (time.Since(h.since) >= keepHeldAfter || h.alive != nil && h.alive.sent) {
+	if after, ok := keepHeldThreshold(); ok && (h.thinking || h.buffered || waiting || h.keptQuiet()) && (time.Since(h.since) >= after || h.alive != nil && h.alive.sent) {
 		h.keepAlive()
 	}
 }
@@ -3779,6 +3780,41 @@ func (h *holdWriter) scan() {
 // (mrten_95615 on Discord). A failure before it is still a status, its
 // Retry-After with it.
 var keepHeldAfter = 3 * time.Second
+
+// keepHeldThreshold returns the delay before a held stream sends early HTTP
+// 200 headers and SSE keepalive comments, and whether early pre-response
+// keepalive is enabled. MAGPIE_KEEP_HELD_AFTER overrides keepHeldAfter:
+//   - unset or empty: uses keepHeldAfter (default 3s)
+//   - "0", "off", "false", "disabled", "none", or any non-positive duration:
+//     disables early pre-response keepalive so client headers wait until an
+//     upstream responds or fails (preserving HTTP error status codes and
+//     onRetry "final" status remapping across long waits and retries)
+//   - a Go duration ("30s", "5m") or positive integer seconds ("300"):
+//     uses that threshold
+//   - any other unreadable value: falls back to keepHeldAfter
+func keepHeldThreshold() (time.Duration, bool) {
+	raw := strings.TrimSpace(os.Getenv("MAGPIE_KEEP_HELD_AFTER"))
+	if raw == "" {
+		return keepHeldAfter, keepHeldAfter > 0
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "false", "disabled", "none":
+		return 0, false
+	}
+	if sec, err := strconv.Atoi(raw); err == nil {
+		if sec <= 0 {
+			return 0, false
+		}
+		return time.Duration(sec) * time.Second, true
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d <= 0 {
+			return 0, false
+		}
+		return d, true
+	}
+	return keepHeldAfter, keepHeldAfter > 0
+}
 
 // keepHeldEvery is the longest a held stream's agent goes without a
 // comment once it has its 200, under keepaliveEvery: the same proxy waits
@@ -3887,6 +3923,9 @@ func (h *holdWriter) keepAlive() {
 		return
 	}
 	if !a.sent {
+		if _, ok := keepHeldThreshold(); !ok {
+			return
+		}
 		if !a.cacheReportUntil.IsZero() {
 			if time.Now().Before(a.cacheReportUntil) {
 				return
@@ -4269,7 +4308,7 @@ func (h *holdWriter) keepQueued() func() {
 				return
 			case <-tick.C:
 				h.mu.Lock()
-				if (time.Since(began) >= keepHeldAfter || h.alive.sent) && (h.ctx == nil || h.ctx.Err() == nil) {
+				if after, ok := keepHeldThreshold(); ok && (time.Since(began) >= after || h.alive.sent) && (h.ctx == nil || h.ctx.Err() == nil) {
 					h.keepAlive()
 					if h.alive.sent {
 						h.hold = true
@@ -4330,8 +4369,10 @@ func (h *holdWriter) watch() func() {
 				// an agent already kept alive (keepQueued, an earlier try)
 				// goes on hearing one every keepaliveEvery: waiting
 				// keepHeldAfter again left it up to twice that with none
-				if time.Since(began) >= keepHeldAfter || h.alive != nil && h.alive.sent {
-					h.keepQuiet()
+				after, ok := keepHeldThreshold()
+				allowEarly := ok && (time.Since(began) >= after || h.alive != nil && h.alive.sent)
+				if allowEarly || h.passing || !h.heard.IsZero() && time.Since(h.heard) >= translatedQuietLongest || h.alive.tooQuiet(0) {
+					h.keepQuietWith(allowEarly)
 				}
 				h.onClock()
 				h.mu.Unlock()
@@ -4392,6 +4433,11 @@ func (h *holdWriter) onClock() {
 // comments only (keepAlive), none of the try, which another account may
 // still answer instead; passed, a comment goes between two lines of it.
 func (h *holdWriter) keepQuiet() {
+	_, ok := keepHeldThreshold()
+	h.keepQuietWith(ok)
+}
+
+func (h *holdWriter) keepQuietWith(allowEarly bool) {
 	if h.slow || h.relooped || h.ended || h.stuck != "" || h.alive == nil || h.alive.proto == provider.Gemini || h.ctx != nil && h.ctx.Err() != nil {
 		return
 	}
@@ -4409,7 +4455,7 @@ func (h *holdWriter) keepQuiet() {
 		// only a stream, no reply yet to an agent that asked for one, or
 		// one yet to say whether it streams (wholeUnsure), none of it sent;
 		// an error held is told as the stream's own once the 200 is out
-		if h.hold && h.failure == 0 && (!h.whole || h.wholeUnsure) && h.status < 400 && (h.stream || h.status == 0 || h.wholeUnsure) {
+		if allowEarly && h.hold && h.failure == 0 && (!h.whole || h.wholeUnsure) && h.status < 400 && (h.stream || h.status == 0 || h.wholeUnsure) {
 			h.keepAlive()
 		}
 		return

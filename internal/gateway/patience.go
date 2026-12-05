@@ -246,7 +246,7 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 	tick := time.NewTicker(min(watchEvery, max(d, time.Millisecond)))
 	defer tick.Stop()
 	for {
-		if hw != nil && time.Since(start) >= keepHeldAfter {
+		if after, ok := keepHeldThreshold(); ok && hw != nil && time.Since(start) >= after {
 			hw.keepAlive()
 		}
 		select {

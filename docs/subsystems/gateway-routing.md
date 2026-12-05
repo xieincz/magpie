@@ -4460,7 +4460,7 @@ passthrough to a Remote magpie asks for a stream instead
 A reply asked whole has nothing to send until it is done, so a proxy in
 front of the remote (a Cloudflare Tunnel, about 100s) hung up with 524
 on a long generation; streamed, the remote sends its 200 and
-`: keepalive` comments after `keepHeldAfter` while the model is quiet.
+`: keepalive` comments after `keepHeldAfter` while the model is quiet (configurable via `MAGPIE_KEEP_HELD_AFTER`, accepting seconds, a Go duration such as `5m`, or `0`/`off` to disable early pre-response keepalive while leaving post-response mid-stream keepalives intact).
 Only this hop changes, and magpie's searcher's (below): every other
 provider is asked as the client asked, and a client that streams is
 relayed its stream.
